@@ -1,0 +1,4 @@
+FirstName;LastName;EmployeeNumber;Position;Email
+Adam;Smith;EMP111;;as@acme.com
+Brenda;Doe;EMP222;;bd@acme.com
+Carolyn;Ferguson;EMP333;;cf@acme.com
