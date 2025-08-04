@@ -1,0 +1,4 @@
+Name;SerialNumber;Category;Brand;Supplier;IsFaulty;IsAvailable
+Some Printer;111;Printers;HP;CompuParts Eswatini;false;true
+Some Laptop;222;Laptops;Dell;CompuParts Eswatini;false;true
+Faulty Laptop;333;laptops;hp;Compuparts Eswatini;false;true
