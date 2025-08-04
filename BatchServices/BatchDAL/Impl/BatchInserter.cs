@@ -30,32 +30,33 @@ public class BatchInserter<T> where T : IEntityInfo
 
     private Dictionary<string, ColumnMapper<T>> Mappings = new();
 
-    private Dictionary<T, EntityEntry<T>> Pending = new();
+    private Dictionary<T, EntityEntry<T>> EntityEntries = new();
 
-    public IEnumerable<T> inserted
+    public IEnumerable<(T, DbStatus)> Entries
     {
-        get => Pending.Values.Where(e => e.DbStatus == DbStatus.Inserted).Select(e => e.Entity);
-    }
-
-    public IEnumerable<(T, DbStatus)> notInserted
-    {
-        get => Pending.Values.Where(e => e.DbStatus != DbStatus.Inserted).Select(e => (e.Entity, e.DbStatus));
+        get => EntityEntries.Values.Where(e => e.DbStatus != DbStatus.Inserted).Select(e => (e.Entity, e.DbStatus));
     }
 
     public void Add(T entity)
     {
-        if (Pending.ContainsKey(entity)) return;
+        if (EntityEntries.ContainsKey(entity))
+        {
+            // the exact same entity has already been added --> nothing to do
+            return;
+        }
         var entry = new EntityEntry<T>(entity);
         if (DedupColumn.Length > 0)
         {
+            // check for in-memory duplicates
             var dedupMapper = Mappings[DedupColumn];
             var col = dedupMapper.GetSqlValue(entity);
-            if (Pending.Values.Any(e => dedupMapper.GetSqlValue(e.Entity) == col))
+            if (EntityEntries.Values.Any(e => dedupMapper.GetSqlValue(e.Entity) == col))
             {
+                // an entity was already added with the same dedup value, mark as duplicate immediately
                 entry.DbStatus = DbStatus.Duplicate;
             }
         }
-        Pending[entity] = entry;
+        EntityEntries[entity] = entry;
     }
 
     public async Task Flush()
@@ -73,7 +74,7 @@ public class BatchInserter<T> where T : IEntityInfo
         var sqlInsert = sb.ToString();
 
         // take a copy of items to insert
-        var processing = Pending.Values.Where(s => s.DbStatus == DbStatus.Unprocessed).ToList();
+        var processing = EntityEntries.Values.Where(s => s.DbStatus == DbStatus.Unprocessed).ToList();
         if (processing.Count > 0)
         {
             using (var connection = new SqlConnection(SqlConnectionString))
@@ -82,9 +83,10 @@ public class BatchInserter<T> where T : IEntityInfo
 
                 if (DedupColumn.Length > 0)
                 {
-                    // check for duplicates and refresh list of entities to process
+                    // check for duplicates vs. database
                     await CheckDuplicates(processing, connection);
-                    processing = Pending.Values.Where(s => s.DbStatus == DbStatus.Unprocessed).ToList();
+                    // refresh list of items to process
+                    processing = EntityEntries.Values.Where(s => s.DbStatus == DbStatus.Unprocessed).ToList();
                 }
 
                 var chunk = new List<EntityEntry<T>>();
@@ -125,85 +127,66 @@ public class BatchInserter<T> where T : IEntityInfo
 
     private async Task CheckDuplicates(List<EntityEntry<T>> processing, SqlConnection connection)
     {
-        var sb = new StringBuilder();
-
-        sb.Append($"SELECT [{DedupColumn}] FROM [{Table}] WHERE [{DedupColumn}] IN (");
-        var sqlSelect = sb.ToString();
-
         var dedupMapper = Mappings[DedupColumn];
-        var chunk = new List<EntityEntry<T>>();
         var dups = new HashSet<string>();
 
-        var first = true;
+        var values = new HashSet<string>();
         for (var i = 0; i < processing.Count; i++)
         {
             var entry = processing[i];
             var value = dedupMapper.GetSqlValue(entry.Entity);
-            if (value == null) continue;
-            chunk.Add(entry);
-            if (first)
+            if (value == null)
             {
-                first = false;
+                // ignore if NULL
+                continue;
             }
-            else
-            {
-                sb.Append(",");
-            }
-            sb.Append("N'");
-            sb.Append(value.Replace("'", "''"));
-            sb.Append("'");
 
-            if (chunk.Count >= ChunkSize)
+            values.Add($"N'{value.Replace("'", "''")}'");
+            if (values.Count >= ChunkSize)
             {
-                sb.Append(")");
-
-                using (var transaction = connection.BeginTransaction())
-                using (var command = new SqlCommand(sb.ToString(), connection, transaction))
-                using (var reader = await command.ExecuteReaderAsync())
-                {
-                    while (await reader.ReadAsync())
-                    {
-                        dups.Add(reader.GetValue(0).ToString());
-                    }
-                }
-                sb.Clear();
-                sb.Append(sqlSelect);
-                first = true;
-                chunk.Clear();
+                // chunk size reached: execute SQL
+                var sqlCommand = $"SELECT [{DedupColumn}] FROM [{Table}] WHERE [{DedupColumn}] IN ({string.Join(",", values)})";
+                dups.UnionWith(await Load(sqlCommand, connection));
+                // reset
+                values.Clear();
             }
         }
 
         // last chunk
-        if (chunk.Count > 0)
+        if (values.Count > 0)
         {
-            sb.Append(")");
-
-            using (var transaction = connection.BeginTransaction())
-            using (var command = new SqlCommand(sb.ToString(), connection, transaction))
-            using (var reader = await command.ExecuteReaderAsync())
-            {
-                while (await reader.ReadAsync())
-                {
-                    dups.Add(reader.GetValue(0).ToString().ToLower());
-                }
-            }
-
-            sb.Clear();
-            chunk.Clear();
+            var sqlCommand = $"SELECT [{DedupColumn}] FROM [{Table}] WHERE [{DedupColumn}] IN ({string.Join(",", values)})";
+            dups.UnionWith(await Load(sqlCommand, connection));
+            // reset
+            values.Clear();
         }
 
-        foreach (var entry in processing)
+        // mark items that already exist in database
+        foreach (var entry in processing.Where(e => dups.Contains(dedupMapper.GetSqlValue(e.Entity).ToLower())))
         {
-            var value = dedupMapper.GetSqlValue(entry.Entity).ToLower();
-            if (dups.Contains(value))
+            entry.DbStatus = DbStatus.Duplicate;
+        }
+    }
+
+    private async Task<HashSet<string>> Load(string sqlCommand, SqlConnection connection)
+    {
+        // load dedup values already in DB
+        var values = new HashSet<string>();
+        using (var transaction = connection.BeginTransaction())
+        using (var command = new SqlCommand(sqlCommand, connection, transaction))
+        using (var reader = await command.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
             {
-                entry.DbStatus = DbStatus.Duplicate;
+                values.Add(reader.GetValue(0).ToString().ToLower());
             }
         }
+        return values;
     }
 
     private async Task Commit(List<EntityEntry<T>> chunk, string sqlCommand, SqlConnection connection)
     {
+        // insert items in the current chunk
         using (var transaction = connection.BeginTransaction())
         using (var command = new SqlCommand(sqlCommand, connection, transaction))
         {
@@ -214,15 +197,17 @@ public class BatchInserter<T> where T : IEntityInfo
         {
             entry.DbStatus = DbStatus.Inserted;
         }
-
+        // reset the chunk list
+        chunk.Clear();
     }
 
     private void AppendSqlValues(StringBuilder sb, T entity)
     {
+        // add the entity column values for insertion
         sb.Append(PrimaryKey.Length > 0 ? "\t(NEWID()" : "\t(");
         foreach (var mapper in Mappings.Values)
         {
-            sb.Append(", ");
+            sb.Append(",");
             var value = mapper.GetSqlValue(entity);
             if (value == null)
             {

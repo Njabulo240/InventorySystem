@@ -50,21 +50,19 @@ public class ImportOffices
 
             await inserter.Flush();
 
-            Console.WriteLine($"Inserted: {inserter.inserted.Count()}");
-            Console.WriteLine($"Not inserted: {inserter.notInserted.Count()}");
+            Console.WriteLine($"Inserted    : {inserter.Entries.Where(e => e.Item2 == DbStatus.Inserted).Count()}");
+            Console.WriteLine($"Not inserted: {inserter.Entries.Where(e => e.Item2 != DbStatus.Inserted).Count()}");
 
             if (output.Length > 0)
             {
-                var sb = new StringBuilder();
-                foreach (var entry in inserter.inserted)
+                var options = new FileStreamOptions { Access = FileAccess.Write, Mode = FileMode.Create, Share = FileShare.Read };
+                using (var writer = new StreamWriter(output, Encoding.UTF8, options))
                 {
-                    sb.AppendLine($"{entry.Name}: OK");
+                    foreach (var entry in inserter.Entries)
+                    {
+                        await writer.WriteLineAsync($"{entry.Item1.Name}: {entry.Item2}");
+                    }
                 }
-                foreach (var entry in inserter.notInserted)
-                {
-                    sb.AppendLine($"{entry.Item1.Name}: {entry.Item2}");
-                }
-                await File.WriteAllTextAsync(output, sb.ToString());
             }
         }
         return 0;
